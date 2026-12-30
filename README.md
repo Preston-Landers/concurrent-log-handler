@@ -32,6 +32,11 @@ instead.
 See [CHANGELOG.md](CHANGELOG.md) for details.
 
 - **Version 0.9.32**: (December 2026)
+  - **Upgrading a subclass?** Remove the Windows locking workaround from
+    [#90](https://github.com/Preston-Landers/concurrent-log-handler/issues/90#issuecomment-6318824347).
+    CLH has included the fix since 0.9.31. If your subclass wraps the
+    private `_do_lock()` method, use `return super()._do_lock()`. Dropping
+    its new boolean return value can leave the file locked.
   - Fix loss of recent backups in `ConcurrentRotatingFileHandler` when
     `use_gzip` is turned off and later on again. Issue
     [#93](https://github.com/Preston-Landers/concurrent-log-handler/issues/93)
@@ -41,8 +46,8 @@ See [CHANGELOG.md](CHANGELOG.md) for details.
   - Fix a deadlock (new in 0.9.29) when a handler is closed, for example by
     `logging.config.dictConfig()`, while another thread writes a record. Issue
     [#92](https://github.com/Preston-Landers/concurrent-log-handler/issues/92)
-  - Fix early release of the file lock, and endless rotation in the timed
-    handler, when a `namer` or `rotator` logs through the same handler.
+  - Keep the file lock when a `namer` or `rotator` logs through the same
+    handler. This also prevents recursive rotation in the timed handler.
 - **Version 0.9.31**: (October 2026)
   - Fix a 1 second stall on Windows when a process waits for the lock that
     another process holds. With portalocker 3.2.0 and later, each emit that
@@ -355,6 +360,19 @@ environment, please keep the following in mind:
      the same file. However, all other rotation settings must be identical
      across these handlers.
 
+7. **Reloading the logging configuration**
+
+   Wait until the current logging call returns before calling
+   `logging.config.dictConfig()` from the same thread. For example, if a
+   `namer`, `rotator`, or signal handler needs to request a reload, set a
+   flag and let the application handle it after the write finishes.
+
+   When the writer itself calls `close()`, cleanup waits until the write finishes.
+   Creating a replacement timed handler for the same log inside the callback
+   can deadlock while it waits for the original handler's file lock. Reusing
+   the original handler's name can also break later incremental updates when
+   the original handler finishes closing.
+
 ## Handler Details
 
 CLH provides two main handler classes:
@@ -480,27 +498,28 @@ You can change `use_gzip` when log files already exist. Stop every process that
 writes to the log, change the setting in all of them, and then restart them.
 Existing backups are not converted.
 
-With `ConcurrentRotatingFileHandler`:
+#### Size-based rotation
 
-- **Off to on:** Uncompressed backups stay as they are, count toward
-  `backupCount`, and age out normally.
-- **On to off:** The handler leaves existing `.gz` backups alone. They do not
-  count toward `backupCount` and are never deleted, so delete them yourself if
-  you do not need them.
-- **Back to on:** The handler manages the leftover `.gz` files again and keeps
-  only the newest `backupCount` backups of both kinds. Move any others that you
-  want to keep to another directory first. If `app.log.1` and `app.log.1.gz`
-  both exist, the handler compares modification times to tell which is newer, so
-  preserve them if you copy or restore backups (for example, with `cp -p`).
+While compression is off, `ConcurrentRotatingFileHandler` leaves existing
+`.gz` backups alone. They do not count toward `backupCount`, so the directory
+can contain more files than that limit. When you turn compression on, both
+plain and compressed backups count toward the limit again.
 
-Before version 0.9.32, turning `use_gzip` back on could delete recent backups.
+If a backup number occurs in both forms, such as `app.log.1` and
+`app.log.1.gz`, the handler uses modification times to merge the two sets
+on rotation. It favors the plain file on a tie. If timestamps tie or files
+are missing, the handler can keep an older backup in place of a newer one.
+Before turning compression back on, copy any backups you need to keep to
+another directory. Preserve modification times when restoring files.
+
+#### Timed rotation
 
 `ConcurrentTimedRotatingFileHandler` counts both compressed and uncompressed
-backups toward `backupCount`. When `maxBytes` triggers multiple rotations in
-the same period, both forms share one counter. For example, if the latest
-backup is `app.log.2026-12-30_10.3.gz` and you turn compression off, the next
-backup in that hour is `app.log.2026-12-30_10.4`. Older `.gz` files still
-age out normally.
+backups toward `backupCount` even when compression is off. When `maxBytes`
+triggers multiple rotations in the same period, both forms share one
+counter. For example, if the latest backup is `app.log.2026-12-30_10.3.gz`
+and you turn compression off, the next backup in that hour is
+`app.log.2026-12-30_10.4`. Older `.gz` files still age out normally.
 
 If an earlier version left both forms with the same timestamp and counter,
 their names cannot tell you which came first. Copy any such backups you

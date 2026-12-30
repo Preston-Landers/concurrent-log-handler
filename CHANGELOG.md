@@ -2,15 +2,23 @@
 
 - 0.9.32
 
+  - **Compatibility note for subclasses.** If you installed the Windows locking workaround from
+    [Issue #90](https://github.com/Preston-Landers/concurrent-log-handler/issues/90#issuecomment-6318824347),
+    remove the override before upgrading. Version 0.9.31 fixed the delay in the built-in handler.
+
+    The private `ConcurrentRotatingFileHandler._do_lock()` method now returns a boolean. `True` means this call
+    acquired the locks and must release them. A nested call returns `False` and leaves rotation and unlocking
+    to the outer call. If your override wraps the base implementation, use `return super()._do_lock()`.
+    Discarding the return value can skip rotation and leave the file locked after the first write.
+
   - Fix loss of recent backups in `ConcurrentRotatingFileHandler` when `use_gzip` is turned off and later on again.
     [Issue #93](https://github.com/Preston-Landers/concurrent-log-handler/issues/93)
 
     While `use_gzip` is off, the handler leaves existing `.gz` backups alone, so `app.log.1` and `app.log.1.gz` can
     both exist. After `use_gzip` was turned on again, the next rotation kept the older `.gz` file and deleted the
-    newer plain file. The handler now keeps the newest `backupCount` files, compressed or not.
-
-    If both forms of the same backup number exist, the handler compares modification times to tell which is newer.
-    The README now explains what happens to existing backups when you change `use_gzip`.
+    newer plain file. The handler now counts each file separately and uses modification times to order the two
+    sets when backup numbers overlap. See the [README](README.md#changing-use_gzip-with-existing-log-files)
+    for limitations when timestamps tie or files are missing.
 
   - Fix loss of recent backups in `ConcurrentTimedRotatingFileHandler` when `maxBytes` triggers several rotations
     in the same period. After cleanup freed an earlier filename, the handler could reuse it and immediately
@@ -23,31 +31,24 @@
   - Fix a deadlock (new in 0.9.29) when a handler is closed while another thread writes a record.
     [Issue #92](https://github.com/Preston-Landers/concurrent-log-handler/issues/92)
 
-    `close()` cleared the lock state without waiting for the write. The writing thread then never released the
-    handler's thread lock, and every other thread that logged through the handler blocked forever. An explicit
-    `close()` was not needed: `logging.config.dictConfig()` closes all existing handlers, which affected
-    `ConcurrentTimedRotatingFileHandler`.
+    An explicit `close()` could leave the thread lock held indefinitely. For `ConcurrentTimedRotatingFileHandler`,
+    calling `logging.config.dictConfig()` in another thread was enough to trigger the deadlock.
 
-    `close()` now waits for the write in progress, including any wait for the file lock. It also no longer closes a
-    log file that another thread has just reopened. A failed attempt to get the lock no longer releases a lock that
-    another thread holds.
+    `close()` now waits for the write in progress, including any wait for the file lock. If the writer itself
+    calls `close()`, for example from a rotation callback, the handler defers cleanup until the write finishes.
+    A failed lock attempt no longer releases another thread's lock. A partially initialized handler can also
+    be closed safely if the application installs a fallback logging configuration.
 
-    If the writing thread itself calls `close()`, for example from a rotation callback, the handler keeps both
-    locks until the outer write finishes. Previously, the write could continue without the file lock or leave
-    other threads blocked.
+    **Reload logging outside rotation callbacks.** If you call `dictConfig()` inside a `namer` or `rotator`,
+    a replacement timed handler for the same log can wait indefinitely for the original handler's lock.
+    Reusing a handler name can also break subsequent incremental configuration. Request the reload in the
+    callback and apply it after the logging call returns.
 
     Thanks to @Me-Phew for the detailed report and proposed fix.
 
-  - Allow `logging.config.dictConfig()` to install a fallback configuration after handler initialization fails.
-    For example, if the lock directory could not be created, closing the partially initialized handler raised
-    `AttributeError`.
-
-  - Fix early release of the file lock when a `namer`, `rotator`, or signal handler logs through a handler that is
-    already writing or rotating in the same thread. The nested call released the lock, so the rest of the rotation
-    and the write ran without it. In `ConcurrentTimedRotatingFileHandler`, the nested call also started another
-    rotation, until Python raised `RecursionError`, and records could be lost. A nested call now only writes its
-    record. It also no longer closes the log file during the outer write when `keep_file_open` is off (always the
-    case on Windows).
+  - Fix early release of the file lock when a `namer` or `rotator` logs through the same handler during rotation.
+    In `ConcurrentTimedRotatingFileHandler`, this could also trigger repeated rotations and a `RecursionError`.
+    A nested write now leaves rotation, unlocking, and closing the outer write's stream to the outer call.
 
 - 0.9.31
 
