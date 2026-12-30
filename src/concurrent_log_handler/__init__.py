@@ -567,11 +567,12 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
         This assumes emit() has already locked the file."""
 
         # Open the stream if it's not already open
-        opened_here = self.stream is None or self.stream.closed
-        if self.stream is None or self.stream.closed:
-            self.stream = self.do_open()
-
         stream = self.stream
+        opened_here = False
+        if stream is None or stream.closed:
+            stream = self.stream = self.do_open()
+            opened_here = True
+
         msg = msg + self.terminator
 
         try:
@@ -759,8 +760,10 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
         logging resets self.lock in the child, but not our _thread_lock. If
         another thread was inside emit() when the process forked, the child
         gets _thread_lock in the held state, with no thread to release it, and
-        its first log call blocks forever. (Before 3.9, logging holds every
-        handler lock across fork(), so emit() cannot be in progress then.)
+        its first log call blocks forever.
+
+        Python 3.7.4 to 3.8 call createLock() in the child and never call this
+        method, so they do not get this reset. Python 3.6 does nothing at fork.
 
         The parent's in-progress write and any deferred close belong to the
         parent alone. The child must be able to close its copy immediately
@@ -868,6 +871,10 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
         try:
             # Do a rename test to determine if we can successfully rename the log file
             os.rename(self.baseFilename, temp_file_name)
+            # A nested record (for example, from a signal handler) may have
+            # reopened the stream before the rename. It then points to the
+            # rotated file, and the outer record would go there too.
+            self._close()
 
             if self.use_gzip:
                 # do_gzip() gives the temp .gz the configured owner and mode

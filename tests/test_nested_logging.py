@@ -221,3 +221,39 @@ def test_logging_during_write(
     assert errors == []
     assert locked == [True], "The nested call released the file lock"
     assert _records(tmp_path) == ["first", "nested", "second"]
+
+
+@pytest.mark.parametrize("use_gzip", [False, True], ids=["plain", "gzip"])
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_logging_around_size_rotation_rename(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    errors: List[str],
+    when: str,
+    use_gzip: bool,
+) -> None:
+    """For example, a signal handler that logs after doRollover() closed the
+    stream. The nested record reopens the stream on the file that is about to
+    be rotated. The outer record must not follow it there.
+    """
+    handler = _make_handler("size", tmp_path, use_gzip, True)
+    _emit(handler, "first")
+    rename = os.rename
+
+    def interrupted_rename(source: str, dest: str) -> None:
+        rotates_log = source == handler.baseFilename
+        if rotates_log and when == "before":
+            _emit(handler, "nested")
+        rename(source, dest)
+        if rotates_log and when == "after":
+            _emit(handler, "nested")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", interrupted_rename)
+        _emit(handler, "second")
+    handler.close()
+
+    assert errors == []
+    current = (tmp_path / "app.log").read_text().split()
+    assert current == (["second"] if when == "before" else ["nested", "second"])
+    assert _records(tmp_path) == ["first", "nested", "second"]

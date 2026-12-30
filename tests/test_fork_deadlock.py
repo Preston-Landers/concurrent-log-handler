@@ -41,8 +41,8 @@ pytestmark = [
     ),
     pytest.mark.skipif(
         sys.version_info < (3, 9),
-        reason="Before 3.9, logging holds every handler lock across fork(), "
-        "so emit() cannot be in progress and these bugs cannot occur",
+        reason="Before 3.9, logging does not call _at_fork_reinit() in the "
+        "child, so the handler cannot reset its lock state there",
     ),
     # Python 3.12+ warns about fork() in a process with threads.
     pytest.mark.filterwarnings("ignore::DeprecationWarning"),
