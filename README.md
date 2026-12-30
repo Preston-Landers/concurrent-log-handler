@@ -31,6 +31,10 @@ instead.
 
 See [CHANGELOG.md](CHANGELOG.md) for details.
 
+- **Version 0.9.32**: (December 2026)
+  - Fix loss of recent backups in `ConcurrentRotatingFileHandler` when
+    `use_gzip` is turned off and later on again. Issue
+    [#93](https://github.com/Preston-Landers/concurrent-log-handler/issues/93)
 - **Version 0.9.31**: (October 2026)
   - Fix a 1 second stall on Windows when a process waits for the lock that
     another process holds. With portalocker 3.2.0 and later, each emit that
@@ -437,7 +441,8 @@ Both handlers share several configuration options (passed as keyword arguments):
 - `delay`: Ignored. Both handlers always open the log file when the first
   record is written.
 - `use_gzip`: (Default: `False`) If `True`, compresses rotated log files using
-  gzip.
+  gzip. See
+  [Changing `use_gzip` with existing log files](#changing-use_gzip-with-existing-log-files).
 - `owner`: Tuple `(uid, gid)` or `['username', 'groupname']` to set file
   ownership on Unix.
 - `chmod`: Integer file mode (e.g., `0o640`) to set permissions on Unix.
@@ -460,6 +465,30 @@ Both handlers share several configuration options (passed as keyword arguments):
     write, for example, for compatibility with certain networked filesystems.
   - On Windows, the log file will always be closed after writes to allow for
     rotation, but this option still affects whether the lock file is kept open.
+
+### Changing `use_gzip` with existing log files
+
+You can change `use_gzip` when log files already exist. Stop every process that
+writes to the log, change the setting in all of them, and then restart them.
+Existing backups are not converted.
+
+With `ConcurrentRotatingFileHandler`:
+
+- **Off to on:** Uncompressed backups stay as they are, count toward
+  `backupCount`, and age out normally.
+- **On to off:** The handler leaves existing `.gz` backups alone. They do not
+  count toward `backupCount` and are never deleted, so delete them yourself if
+  you do not need them.
+- **Back to on:** The handler manages the leftover `.gz` files again and keeps
+  only the newest `backupCount` backups of both kinds. Move any others that you
+  want to keep to another directory first. If `app.log.1` and `app.log.1.gz`
+  both exist, the handler compares modification times to tell which is newer, so
+  preserve them if you copy or restore backups (for example, with `cp -p`).
+
+Before version 0.9.32, turning `use_gzip` back on could delete recent backups.
+
+`ConcurrentTimedRotatingFileHandler` always counts both compressed and
+uncompressed backups toward `backupCount`.
 
 ---
 

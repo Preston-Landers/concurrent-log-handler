@@ -25,3 +25,4 @@ coverage.xml
 lcov.info
 .python-version
 .claude
+.DS_Store

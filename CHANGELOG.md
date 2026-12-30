@@ -1,5 +1,17 @@
 # Change Log
 
+- 0.9.32
+
+  - Fix loss of recent backups in `ConcurrentRotatingFileHandler` when `use_gzip` is turned off and later on again.
+    [Issue #93](https://github.com/Preston-Landers/concurrent-log-handler/issues/93)
+
+    While `use_gzip` is off, the handler leaves existing `.gz` backups alone, so `app.log.1` and `app.log.1.gz` can
+    both exist. After `use_gzip` was turned on again, the next rotation kept the older `.gz` file and deleted the
+    newer plain file. The handler now keeps the newest `backupCount` files, compressed or not.
+
+    If both forms of the same backup number exist, the handler compares modification times to tell which is newer.
+    The README now explains what happens to existing backups when you change `use_gzip`.
+
 - 0.9.31
 
   - Fix a 1 second stall on Windows when a process waits for the lock that another process holds.

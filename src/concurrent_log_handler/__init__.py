@@ -56,6 +56,7 @@ This module supports Python 3.6 and later.
 
 import datetime as dt
 import errno
+import heapq
 import logging
 import os
 import stat
@@ -740,7 +741,7 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
         finally:
             super(ConcurrentRotatingFileHandler, self).close()
 
-    def doRollover(self) -> None:  # noqa: C901, PLR0912, PLR0915
+    def doRollover(self) -> None:  # noqa: C901, PLR0912
         """
         Do a rollover, as described in __init__().
         """
@@ -803,20 +804,6 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
             self._console_log(f"rename failed.  File in use? e={e}", stack=True)
             return
 
-        gzip_ext = ".gz" if self.use_gzip else ""
-
-        def do_rename(source_fn: str, dest_fn: str) -> None:
-            self._console_log(f"Rename {source_fn} -> {dest_fn + gzip_ext}")
-            if os.path.exists(dest_fn):
-                os.remove(dest_fn)
-            if os.path.exists(dest_fn + gzip_ext):
-                os.remove(dest_fn + gzip_ext)
-            source_gzip = source_fn + gzip_ext
-            if os.path.exists(source_gzip):
-                os.rename(source_gzip, dest_fn + gzip_ext)
-            elif os.path.exists(source_fn):
-                os.rename(source_fn, dest_fn)
-
         # Q: Is there some way to protect this code from a KeyboardInterrupt?
         # This isn't necessarily a data loss issue, but it certainly does
         # break the rotation process during stress testing.
@@ -827,28 +814,77 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
         # nobody's complained about this being an issue; so the additional
         # code complexity isn't warranted.
 
-        do_renames = []
-        for i in range(1, self.backupCount):
-            sfn = self.rotation_filename(f"{self.baseFilename}.{i}")
-            dfn = self.rotation_filename(f"{self.baseFilename}.{i + 1}")
-            # Also match an uncompressed file. A failed gzip (for example,
-            # disk full) leaves ".N" instead of ".N.gz". If the chain stopped
-            # there, do_rename() would delete that file below.
-            if os.path.exists(sfn + gzip_ext) or os.path.exists(sfn):
-                do_renames.append((sfn, dfn))
-            else:
-                # Break looking for more rollover files as soon as we can't find one
-                # at the expected name.
-                break
+        self._shift_backups()
 
-        for sfn, dfn in reversed(do_renames):
-            do_rename(sfn, dfn)
-
-        dfn = self.rotation_filename(self.baseFilename + ".1")
-        do_rename(temp_file_name, dfn)
+        dfn = self.rotation_filename(f"{self.baseFilename}.1")
+        # A failed gzip leaves the temp file uncompressed. Keep it that way.
+        if self.use_gzip and os.path.exists(temp_file_name + ".gz"):
+            self._rename_backup(temp_file_name + ".gz", dfn + ".gz")
+        else:
+            self._rename_backup(temp_file_name, dfn)
 
         self.num_rollovers += 1
         self._console_log("Rotation completed (on size)")
+
+    def _rename_backup(self, source_fn: str, dest_fn: str) -> None:
+        self._console_log(f"Rename {source_fn} -> {dest_fn}")
+        # Windows refuses to rename onto an existing file.
+        if os.path.exists(dest_fn):
+            os.remove(dest_fn)
+        os.rename(source_fn, dest_fn)
+
+    def _shift_backups(self) -> None:  # noqa: C901
+        """Free slot 1 for the new backup, and delete backups over backupCount.
+
+        With use_gzip, slot N can hold ".N.gz", ".N" (after a failed gzip, or
+        from a time when use_gzip was off), or both. Both exist if use_gzip was
+        on, then off, then on again, because without use_gzip we leave ".gz"
+        files alone. Each file needs its own slot, or we lose one (Issue #93).
+        """
+        backups = []  # Newest to oldest: (slot, name, extension)
+        has_both_forms = False
+        for slot in range(1, self.backupCount + 1):
+            name = self.rotation_filename(f"{self.baseFilename}.{slot}")
+            has_plain = os.path.exists(name)
+            has_gzip = self.use_gzip and os.path.exists(name + ".gz")
+            if has_plain:
+                backups.append((slot, name, ""))
+            if has_gzip:
+                backups.append((slot, name + ".gz", ".gz"))
+            has_both_forms = has_both_forms or (has_plain and has_gzip)
+            # The files found so far move to slot 2 and up. If they fit in the
+            # slots up to this one, later files can stay where they are.
+            if len(backups) < slot:
+                break
+
+        if has_both_forms:
+            # The names cannot tell us which form is newer, so compare the
+            # modification times, which renames keep. Each form is already in
+            # order, so merge the two lists. On a tie, the plain file is first.
+            backups = list(
+                heapq.merge(
+                    [b for b in backups if not b[2]],
+                    [b for b in backups if b[2]],
+                    key=lambda b: -os.stat(b[1]).st_mtime_ns,
+                )
+            )
+
+        moves_up = []
+        moves_down = []
+        for dest_slot, (slot, source_fn, ext) in enumerate(backups, start=2):
+            if dest_slot > self.backupCount:
+                self._console_log(f"Remove old backup {source_fn}")
+                os.remove(source_fn)
+                continue
+            dest_fn = self.rotation_filename(f"{self.baseFilename}.{dest_slot}") + ext
+            if dest_slot > slot:
+                moves_up.append((source_fn, dest_fn))
+            elif dest_slot < slot:  # Only possible after a merge
+                moves_down.append((source_fn, dest_fn))
+
+        # In this order, each destination is free by the time we need it.
+        for source_fn, dest_fn in moves_up[::-1] + moves_down:
+            self._rename_backup(source_fn, dest_fn)
 
     def shouldRollover(self, record: logging.LogRecord) -> bool:  # noqa: ARG002
         """
