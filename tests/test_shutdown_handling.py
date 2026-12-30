@@ -17,6 +17,30 @@ from pathlib import Path
 import pytest
 
 
+def test_dictconfig_after_failed_handler_init(tmp_path: Path) -> None:
+    """Fallback configuration closes the handler still held by the traceback."""
+    # Run separately so dictConfig() doesn't close pytest's own handlers.
+    (tmp_path / "file").touch()
+    script = textwrap.dedent("""
+        import logging.config
+        import sys
+
+        sys.path.insert(0, sys.argv[1])
+        from concurrent_log_handler import ConcurrentRotatingFileHandler
+
+        try:
+            ConcurrentRotatingFileHandler("app.log", lock_file_directory="file/locks")
+        except OSError:
+            logging.config.dictConfig({"version": 1})
+        else:
+            raise AssertionError("Expected lock directory creation to fail")
+        """)
+    src = Path(__file__).resolve().parents[1] / "src"
+    subprocess.run(
+        [sys.executable, "-c", script, str(src)], cwd=tmp_path, check=True, timeout=30
+    )
+
+
 def test_logging_during_shutdown():
     """Test that logging during Python shutdown doesn't cause NameError.
 

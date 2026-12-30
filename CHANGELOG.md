@@ -26,6 +26,10 @@
 
     Thanks to @Me-Phew for the detailed report and proposed fix.
 
+  - Allow `logging.config.dictConfig()` to install a fallback configuration after handler initialization fails.
+    For example, if the lock directory could not be created, closing the partially initialized handler raised
+    `AttributeError`.
+
   - Fix early release of the file lock when a `namer`, `rotator`, or signal handler logs through a handler that is
     already writing or rotating in the same thread. The nested call released the lock, so the rest of the rotation
     and the write ran without it. In `ConcurrentTimedRotatingFileHandler`, the nested call also started another

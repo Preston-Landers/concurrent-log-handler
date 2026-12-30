@@ -224,9 +224,21 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
         # For the LOCK file, we try to honor the user's preference
         self._actual_keep_lock_file_open = self.user_keep_file_open_preference
 
+        # logging.Handler registers us for shutdown during super().__init__().
+        # If setup fails later, dictConfig() can still call close() on us.
         # noinspection PyTypeChecker
         self.stream: Optional[TextIOWrapper] = None  # type: ignore[assignment]
         self.stream_lock: Optional[TextIOWrapper] = None
+        self.is_locked = False
+        # In-process thread serialisation.  flock() is per-open-file-description
+        # and does NOT serialise threads that share the same FD.  The RLock here
+        # fills that gap and makes emit() safe to call directly from concurrent
+        # threads (the standard Logger→Handler.handle() path also uses an RLock
+        # from logging.Handler, but we can't rely on that always being held).
+        # RLock (rather than Lock) lets the same thread re-enter _do_lock() via
+        # recursive logging without deadlocking.
+        self._thread_lock: threading.RLock = threading.RLock()
+
         self.owner = owner
         self.chmod = chmod
         self.umask = umask
@@ -280,15 +292,6 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
             ).gr_gid
 
         self.lockFilename = self.getLockFilename(lock_file_directory)
-        self.is_locked = False
-        # In-process thread serialisation.  flock() is per-open-file-description
-        # and does NOT serialise threads that share the same FD.  The RLock here
-        # fills that gap and makes emit() safe to call directly from concurrent
-        # threads (the standard Logger→Handler.handle() path also uses an RLock
-        # from logging.Handler, but we can't rely on that always being held).
-        # RLock (rather than Lock) lets the same thread re-enter _do_lock() via
-        # recursive logging without deadlocking.
-        self._thread_lock: threading.RLock = threading.RLock()
         # Capture the PID at creation so we can detect if this handler is later
         # used in a forked child process.  flock() locks are per-open-file-
         # description; when a child inherits the parent's lock-file FD the two
