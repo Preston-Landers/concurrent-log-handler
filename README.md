@@ -35,6 +35,9 @@ See [CHANGELOG.md](CHANGELOG.md) for details.
   - Fix loss of recent backups in `ConcurrentRotatingFileHandler` when
     `use_gzip` is turned off and later on again. Issue
     [#93](https://github.com/Preston-Landers/concurrent-log-handler/issues/93)
+  - Fix a deadlock (new in 0.9.29) when a handler is closed, for example by
+    `logging.config.dictConfig()`, while another thread writes a record. Issue
+    [#92](https://github.com/Preston-Landers/concurrent-log-handler/issues/92)
 - **Version 0.9.31**: (October 2026)
   - Fix a 1 second stall on Windows when a process waits for the lock that
     another process holds. With portalocker 3.2.0 and later, each emit that

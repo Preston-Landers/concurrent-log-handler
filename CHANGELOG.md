@@ -12,6 +12,20 @@
     If both forms of the same backup number exist, the handler compares modification times to tell which is newer.
     The README now explains what happens to existing backups when you change `use_gzip`.
 
+  - Fix a deadlock (new in 0.9.29) when a handler is closed while another thread writes a record.
+    [Issue #92](https://github.com/Preston-Landers/concurrent-log-handler/issues/92)
+
+    `close()` cleared the lock state without waiting for the write. The writing thread then never released the
+    handler's thread lock, and every other thread that logged through the handler blocked forever. An explicit
+    `close()` was not needed: `logging.config.dictConfig()` closes all existing handlers, which affected
+    `ConcurrentTimedRotatingFileHandler`.
+
+    `close()` now waits for the write in progress, including any wait for the file lock. It also no longer closes a
+    log file that another thread has just reopened. A failed attempt to get the lock no longer releases a lock that
+    another thread holds.
+
+    Thanks to @Me-Phew for the detailed report and proposed fix.
+
 - 0.9.31
 
   - Fix a 1 second stall on Windows when a process waits for the lock that another process holds.

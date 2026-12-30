@@ -467,9 +467,10 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
         """
         try:
             msg = self.format(record)
+            # Not inside the try block: if this fails, another thread may hold
+            # the lock, and _do_unlock() would release it.
+            self._do_lock()
             try:
-                self._do_lock()
-
                 # Perform stale handle check if we are keeping the file open on POSIX
                 self._check_stream()
 
@@ -721,25 +722,38 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
         self.is_locked = False
 
     def close(self) -> None:
-        """Close log stream and stream_lock."""
-        # self._console_log("In close()", stack=True)
+        """Close log stream and stream_lock.
+
+        Wait for a write in progress in another thread. Without this, close()
+        cleared the state that _do_unlock() needs to release _thread_lock, and
+        every other thread that logged then blocked forever (Issue #92).
+        """
         try:
-            # Always fully close files when the handler is closed
-            if self.stream and not self.stream.closed:
-                self.stream.close()
+            with self._thread_lock:
+                # Always fully close files when the handler is closed
+                if self.stream and not self.stream.closed:
+                    self.stream.close()
                 # noinspection PyTypeChecker
                 self.stream = None
 
-            # Also close the lock file if it's open
-            if self.stream_lock and not self.stream_lock.closed:
+                # If the lock is still held, this thread is inside emit() (for
+                # example, a signal handler called logging.shutdown()). Unlock
+                # fully here, because emit() can't after we clear stream_lock.
                 if self.is_locked:
                     with suppress(Exception):
-                        unlock(self.stream_lock)
-                    self.is_locked = False
-                self.stream_lock.close()
+                        self._do_unlock()
+
+                # Also close the lock file if it's open
+                if self.stream_lock and not self.stream_lock.closed:
+                    self.stream_lock.close()
                 self.stream_lock = None
         finally:
-            super(ConcurrentRotatingFileHandler, self).close()
+            # Not under _thread_lock: this takes the global logging lock, and
+            # dictConfig() holds that lock when it calls close().
+            #
+            # Skip FileHandler.close(). It would close self.stream again, but
+            # by now another thread may have reopened it for a new record.
+            super(logging.FileHandler, self).close()
 
     def doRollover(self) -> None:  # noqa: C901, PLR0912
         """
@@ -1287,9 +1301,10 @@ class ConcurrentTimedRotatingFileHandler(TimedRotatingFileHandler):
         """
         try:
             msg = self.format(record)
+            # Not inside the try block: if this fails, another thread may hold
+            # the lock, and _do_unlock() would release it.
+            self.clh._do_lock()
             try:
-                self.clh._do_lock()
-
                 # CRITICAL: Call the check method on the composed handler
                 self.clh._check_stream()
 
