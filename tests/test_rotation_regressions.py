@@ -16,7 +16,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 import pytest
 
@@ -201,6 +201,86 @@ def test_empty_slot_ends_the_shift(tmp_path: Path, use_gzip: bool) -> None:
 
     _write_records(tmp_path, "E", use_gzip=use_gzip)
     assert _backups(tmp_path) == {f"1{ext}": "D", f"2{ext}": "C", f"3{ext}": "A"}
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        (True, False, True),
+        (False, True, False),
+        (True, True, True),
+        (False, False, False),
+    ],
+    ids=["off-then-on", "on-then-off", "gzip", "plain"],
+)
+def test_timed_retention_within_one_period(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: Tuple[bool, bool, bool]
+) -> None:
+    """Each size rotation must sort after the previous one, even after cleanup
+    frees the original name and even across restarts with different settings.
+    """
+    monkeypatch.setattr(
+        ConcurrentTimedRotatingFileHandler,
+        "_get_current_time",
+        lambda _self: 1_735_689_600,
+    )
+    records = "ABCDEFGHIJKLMN"
+    for use_gzip, indices in zip(settings, (range(4), range(4, 9), range(9, 14))):
+        handler = ConcurrentTimedRotatingFileHandler(
+            str(tmp_path / "app.log"),
+            when="H",
+            utc=True,
+            maxBytes=1,
+            backupCount=3,
+            use_gzip=use_gzip,
+        )
+        logger = logging.Logger("timed")
+        logger.addHandler(handler)
+        try:
+            for index in indices:
+                record = records[index]
+                logger.info(record)
+                backups = _backups(tmp_path)
+                expected = records[max(0, index - handler.backupCount) : index]
+                assert sorted(backups.values()) == list(expected)
+                assert (tmp_path / "app.log").read_text().strip() == record
+                if index:
+                    suffix = "2025-01-01_00" + (f".{index - 1}" if index > 1 else "")
+                    assert backups[suffix + (".gz" if use_gzip else "")] == expected[-1]
+        finally:
+            handler.close()
+
+
+def test_timed_counter_skips_gaps_and_resets_for_new_period(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only backups for the current period contribute to its next counter."""
+    now = 1_735_689_600  # 2025-01-01 00:00 UTC
+    monkeypatch.setattr(
+        ConcurrentTimedRotatingFileHandler, "_get_current_time", lambda _self: now
+    )
+    (tmp_path / "app.log.2025-01-01_00.2").write_text("A")
+    (tmp_path / "app.log.2025-01-01_00.10.gz").write_bytes(gzip.compress(b"B"))
+    handler = ConcurrentTimedRotatingFileHandler(
+        str(tmp_path / "app.log"), when="H", utc=True, maxBytes=1, backupCount=0
+    )
+    logger = logging.Logger("timed")
+    logger.addHandler(handler)
+    try:
+        logger.info("C")
+        logger.info("D")
+        now += 3600
+        logger.info("E")  # Close the previous period.
+        logger.info("F")  # First size rotation in the next period.
+    finally:
+        handler.close()
+    assert _backups(tmp_path) == {
+        "2025-01-01_00.2": "A",
+        "2025-01-01_00.10.gz": "B",
+        "2025-01-01_00.11": "C",
+        "2025-01-01_00.12": "D",
+        "2025-01-01_01": "E",
+    }
 
 
 def test_timed_failed_gzip_file_is_not_overwritten(

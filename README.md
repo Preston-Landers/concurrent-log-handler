@@ -35,6 +35,9 @@ See [CHANGELOG.md](CHANGELOG.md) for details.
   - Fix loss of recent backups in `ConcurrentRotatingFileHandler` when
     `use_gzip` is turned off and later on again. Issue
     [#93](https://github.com/Preston-Landers/concurrent-log-handler/issues/93)
+  - Fix loss of recent backups in `ConcurrentTimedRotatingFileHandler` when
+    `maxBytes` triggers several rotations in one period, including when
+    `use_gzip` changes.
   - Fix a deadlock (new in 0.9.29) when a handler is closed, for example by
     `logging.config.dictConfig()`, while another thread writes a record. Issue
     [#92](https://github.com/Preston-Landers/concurrent-log-handler/issues/92)
@@ -492,8 +495,16 @@ With `ConcurrentRotatingFileHandler`:
 
 Before version 0.9.32, turning `use_gzip` back on could delete recent backups.
 
-`ConcurrentTimedRotatingFileHandler` always counts both compressed and
-uncompressed backups toward `backupCount`.
+`ConcurrentTimedRotatingFileHandler` counts both compressed and uncompressed
+backups toward `backupCount`. When `maxBytes` triggers multiple rotations in
+the same period, both forms share one counter. For example, if the latest
+backup is `app.log.2026-12-30_10.3.gz` and you turn compression off, the next
+backup in that hour is `app.log.2026-12-30_10.4`. Older `.gz` files still
+age out normally.
+
+If an earlier version left both forms with the same timestamp and counter,
+their names cannot tell you which came first. Copy any such backups you
+need to keep to another directory before restarting.
 
 ---
 

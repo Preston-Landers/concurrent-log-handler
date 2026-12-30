@@ -12,6 +12,14 @@
     If both forms of the same backup number exist, the handler compares modification times to tell which is newer.
     The README now explains what happens to existing backups when you change `use_gzip`.
 
+  - Fix loss of recent backups in `ConcurrentTimedRotatingFileHandler` when `maxBytes` triggers several rotations
+    in the same period. After cleanup freed an earlier filename, the handler could reuse it and immediately
+    delete the new backup as the oldest. Turning off `use_gzip` could also cause the handler to reuse a number
+    already taken by a compressed backup.
+
+    The handler now continues after the highest counter for that period, counting both plain and compressed
+    backups regardless of the current `use_gzip` setting.
+
   - Fix a deadlock (new in 0.9.29) when a handler is closed while another thread writes a record.
     [Issue #92](https://github.com/Preston-Landers/concurrent-log-handler/issues/92)
 

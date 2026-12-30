@@ -1534,6 +1534,34 @@ class ConcurrentTimedRotatingFileHandler(TimedRotatingFileHandler):
 
         return time_rollover_needed or size_rollover_needed
 
+    def _next_rotation_filename(self, period_name: str) -> str:
+        """Choose a name that sorts after every backup for this period.
+
+        Cleanup can leave gaps, including the unnumbered name. Reusing a gap
+        would make getFilesToDelete() treat the new backup as an old one.
+        Both plain and compressed backups share the counter across restarts.
+        """
+        directory, basename = os.path.split(period_name)
+        prefix = basename + "."
+        counter = 0
+        # A custom rotator may create its own directory, or may only have
+        # write access. In that case fall back to checking individual names.
+        with suppress(FileNotFoundError, PermissionError):
+            for name in os.listdir(directory or "."):
+                if not name.startswith(prefix):
+                    continue
+                suffix = name[len(prefix) :]
+                if suffix.endswith(".gz"):
+                    suffix = suffix[:-3]
+                if suffix.isdecimal():
+                    counter = max(counter, int(suffix) + 1)
+
+        candidate = f"{period_name}.{counter}" if counter else period_name
+        while os.path.exists(candidate) or os.path.exists(candidate + ".gz"):
+            counter += 1
+            candidate = f"{period_name}.{counter}"
+        return candidate
+
     def doRollover(self) -> None:  # noqa: C901, PLR0912, PLR0915
         """
         do a rollover; in this case, a date/time stamp is appended to the filename
@@ -1616,22 +1644,7 @@ class ConcurrentTimedRotatingFileHandler(TimedRotatingFileHandler):
             self.baseFilename + "." + time.strftime(self.suffix, timeTuple)
         )
 
-        gzip_ext = ".gz" if self.clh.use_gzip else ""
-
-        def name_taken(name: str) -> bool:
-            # Check both forms. A failed gzip (for example, disk full) leaves
-            # the uncompressed file, and rename() would replace it.
-            return os.path.exists(name) or os.path.exists(name + gzip_ext)
-
-        if name_taken(dfn):
-            base_dfn_for_counter = dfn
-            counter = 1
-            while True:
-                numbered_dfn_candidate = f"{base_dfn_for_counter}.{counter}"
-                if not name_taken(numbered_dfn_candidate):
-                    dfn = numbered_dfn_candidate
-                    break
-                counter += 1
+        dfn = self._next_rotation_filename(dfn)
 
         self.rotate(self.baseFilename, dfn)
         # If the namer or rotator logged a record, that reopened the stream,
@@ -1694,7 +1707,6 @@ class ConcurrentTimedRotatingFileHandler(TimedRotatingFileHandler):
         dirName, baseName = os.path.split(self.baseFilename)
         fileNames = os.listdir(dirName)
         file_data_for_sorting = []
-        gzip_ext = ".gz" if self.clh.use_gzip else ""
 
         for fileName in fileNames:
             # Huh... interesting. PyCharm detected a 20 line duplicate here
@@ -1706,8 +1718,8 @@ class ConcurrentTimedRotatingFileHandler(TimedRotatingFileHandler):
             time_part = ""
             counter_part = 0
             parse_name = fileName
-            if gzip_ext and parse_name.endswith(gzip_ext):
-                parse_name = parse_name[: -len(gzip_ext)]
+            if parse_name.endswith(".gz"):
+                parse_name = parse_name[:-3]
 
             parts = parse_name[len(baseName) + 1 :].split(".")
 
