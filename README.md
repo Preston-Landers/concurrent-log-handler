@@ -32,11 +32,6 @@ instead.
 See [CHANGELOG.md](CHANGELOG.md) for details.
 
 - **Version 0.9.32**: (December 2026)
-  - **Upgrading a subclass?** Remove the Windows locking workaround from
-    [#90](https://github.com/Preston-Landers/concurrent-log-handler/issues/90#issuecomment-6318824347).
-    CLH has included the fix since 0.9.31. If your subclass wraps the
-    private `_do_lock()` method, use `return super()._do_lock()`. Dropping
-    its new boolean return value can leave the file locked.
   - Fix loss of recent backups in `ConcurrentRotatingFileHandler` when
     `use_gzip` is turned off and later on again. Issue
     [#93](https://github.com/Preston-Landers/concurrent-log-handler/issues/93)

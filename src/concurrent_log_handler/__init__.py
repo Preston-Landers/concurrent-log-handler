@@ -484,7 +484,7 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
             msg = self.format(record)
             # Not inside the try block: if this fails, another thread may hold
             # the lock, and _do_unlock() would release it.
-            owns_lock = self._do_lock()
+            owns_lock = self._do_lock() is not False
             try:
                 # Perform stale handle check if we are keeping the file open on POSIX
                 self._check_stream()
@@ -600,6 +600,9 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
         _do_unlock(). Return False for a nested call, for example if a namer
         logs during a rotation. This thread already holds the locks then, and
         only the outer call may release them.
+
+        Callers must check for `is not False`. Before 0.9.32 this method
+        returned None, and an override in a subclass may still do so.
         """
         # Acquire the in-process threading RLock first.
         # flock() is per-open-file-description and does NOT prevent two threads
@@ -732,7 +735,9 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
 
     def _release_thread_lock(self) -> None:
         """Finish a deferred close on the way out of the outermost write."""
-        self._lock_depth -= 1
+        # An override that replaces _do_lock() may not increment the depth. Below
+        # zero, it would look like a write in progress, and defer every close().
+        self._lock_depth = max(0, self._lock_depth - 1)
         if self._lock_depth or not self._pending_closes:
             self._thread_lock.release()
             return
@@ -1358,7 +1363,7 @@ class ConcurrentTimedRotatingFileHandler(TimedRotatingFileHandler):
             msg = self.format(record)
             # Not inside the try block: if this fails, another thread may hold
             # the lock, and _do_unlock() would release it.
-            owns_lock = self.clh._do_lock()
+            owns_lock = self.clh._do_lock() is not False
             try:
                 # CRITICAL: Call the check method on the composed handler
                 self.clh._check_stream()
@@ -1478,7 +1483,7 @@ class ConcurrentTimedRotatingFileHandler(TimedRotatingFileHandler):
     def initialize_rollover_time(self) -> None:
         """Run by the __init__ to read an existing rollover time from the lockfile,
         and if it can't do that, compute and write a new one."""
-        owns_lock = self.clh._do_lock()
+        owns_lock = self.clh._do_lock() is not False
         try:
             self.read_rollover_time()
             self._console_log(

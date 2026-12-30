@@ -2,15 +2,6 @@
 
 - 0.9.32
 
-  - **Compatibility note for subclasses.** If you installed the Windows locking workaround from
-    [Issue #90](https://github.com/Preston-Landers/concurrent-log-handler/issues/90#issuecomment-6318824347),
-    remove the override before upgrading. Version 0.9.31 fixed the delay in the built-in handler.
-
-    The private `ConcurrentRotatingFileHandler._do_lock()` method now returns a boolean. `True` means this call
-    acquired the locks and must release them. A nested call returns `False` and leaves rotation and unlocking
-    to the outer call. If your override wraps the base implementation, use `return super()._do_lock()`.
-    Discarding the return value can skip rotation and leave the file locked after the first write.
-
   - Fix loss of recent backups in `ConcurrentRotatingFileHandler` when `use_gzip` is turned off and later on again.
     [Issue #93](https://github.com/Preston-Landers/concurrent-log-handler/issues/93)
 
@@ -49,6 +40,11 @@
   - Fix early release of the file lock when a `namer` or `rotator` logs through the same handler during rotation.
     In `ConcurrentTimedRotatingFileHandler`, this could also trigger repeated rotations and a `RecursionError`.
     A nested write now leaves rotation, unlocking, and closing the outer write's stream to the outer call.
+
+  - Subclasses that override the private `_do_lock()` method continue to work. If you added the Windows workaround
+    from [Issue #90](https://github.com/Preston-Landers/concurrent-log-handler/issues/90#issuecomment-6318824347),
+    you can remove it, because 0.9.31 fixed the delay. An override that wraps the base method should return its
+    result, to get the fixes for nested logging.
 
 - 0.9.31
 
