@@ -26,6 +26,13 @@
 
     Thanks to @Me-Phew for the detailed report and proposed fix.
 
+  - Fix early release of the file lock when a `namer`, `rotator`, or signal handler logs through a handler that is
+    already writing or rotating in the same thread. The nested call released the lock, so the rest of the rotation
+    and the write ran without it. In `ConcurrentTimedRotatingFileHandler`, the nested call also started another
+    rotation, until Python raised `RecursionError`, and records could be lost. A nested call now only writes its
+    record. It also no longer closes the log file during the outer write when `keep_file_open` is off (always the
+    case on Windows).
+
 - 0.9.31
 
   - Fix a 1 second stall on Windows when a process waits for the lock that another process holds.

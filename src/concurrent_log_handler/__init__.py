@@ -469,13 +469,15 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
             msg = self.format(record)
             # Not inside the try block: if this fails, another thread may hold
             # the lock, and _do_unlock() would release it.
-            self._do_lock()
+            owns_lock = self._do_lock()
             try:
                 # Perform stale handle check if we are keeping the file open on POSIX
                 self._check_stream()
 
                 try:
-                    if self.shouldRollover(record):
+                    # A nested call must not rotate: the outer call may be
+                    # in the middle of a rotation or a write.
+                    if owns_lock and self.shouldRollover(record):
                         self.doRollover()
                 except Exception as e:
                     self._console_log(
@@ -486,7 +488,8 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
                 self.do_write(msg)
 
             finally:
-                self._do_unlock()
+                if owns_lock:
+                    self._do_unlock()
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception:
@@ -549,6 +552,7 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
         This assumes emit() has already locked the file."""
 
         # Open the stream if it's not already open
+        opened_here = self.stream is None or self.stream.closed
         if self.stream is None or self.stream.closed:
             self.stream = self.do_open()
 
@@ -556,26 +560,32 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
         msg = msg + self.terminator
 
         try:
-            stream.write(msg)
-        except UnicodeError:
-            # Try to emit in a form acceptable to the output encoding
-            # The unicode_error_policy determines whether this is lossy.
             try:
+                stream.write(msg)
+            except UnicodeError:
+                # Try to emit in a form acceptable to the output encoding
+                # The unicode_error_policy determines whether this is lossy.
                 encoding = getattr(stream, "encoding", self.encoding or "us-ascii")
                 msg_bin = msg.encode(encoding, self.unicode_error_policy)
                 msg = msg_bin.decode(encoding, self.unicode_error_policy)
                 stream.write(msg)
-            except UnicodeError:
-                # self._console_log(str(e))
-                raise
 
-        stream.flush()
+            stream.flush()
+        finally:
+            # Only close the stream if we're not keeping it open (platform-aware).
+            # If it was already open, this is a nested call (for example, from a
+            # signal handler), and the outer call still has to write to it.
+            if opened_here and not self._actual_keep_log_stream_open:
+                self._close()
 
-        # Only close the stream if we're not keeping it open (platform-aware)
-        if not self._actual_keep_log_stream_open:
-            self._close()
+    def _do_lock(self) -> bool:
+        """Take the thread lock and the file lock.
 
-    def _do_lock(self) -> None:
+        Return True if this call took them. Then the caller must call
+        _do_unlock(). Return False for a nested call, for example if a namer
+        logs during a rotation. This thread already holds the locks then, and
+        only the outer call may release them.
+        """
         # Acquire the in-process threading RLock first.
         # flock() is per-open-file-description and does NOT prevent two threads
         # in the same process (sharing the same FD) from both "holding" the lock
@@ -616,7 +626,7 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
                 # Recursive call from the same thread (e.g. formatter triggered
                 # a log message).  Return without re-acquiring; the finally
                 # block releases the thread lock we just acquired.
-                return
+                return False
 
             # Open the lock file if it's not already open
             if self.stream_lock is None or self.stream_lock.closed:
@@ -644,6 +654,7 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
                     )
             else:
                 self._console_log("No self.stream_lock to lock", stack=True)
+            return not release_in_finally
         finally:
             if release_in_finally:
                 # Recursive call, no stream_lock, or lock acquisition failed:
@@ -1303,13 +1314,15 @@ class ConcurrentTimedRotatingFileHandler(TimedRotatingFileHandler):
             msg = self.format(record)
             # Not inside the try block: if this fails, another thread may hold
             # the lock, and _do_unlock() would release it.
-            self.clh._do_lock()
+            owns_lock = self.clh._do_lock()
             try:
                 # CRITICAL: Call the check method on the composed handler
                 self.clh._check_stream()
 
                 try:
-                    if self.shouldRollover(record):
+                    # A nested call must not rotate: the outer call may be
+                    # in the middle of a rotation or a write.
+                    if owns_lock and self.shouldRollover(record):
                         self.doRollover()
                 except Exception as e:
                     self._console_log(
@@ -1322,7 +1335,8 @@ class ConcurrentTimedRotatingFileHandler(TimedRotatingFileHandler):
                 self.clh.do_write(msg)
 
             finally:
-                self.clh._do_unlock()
+                if owns_lock:
+                    self.clh._do_unlock()
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception:
@@ -1575,6 +1589,9 @@ class ConcurrentTimedRotatingFileHandler(TimedRotatingFileHandler):
                 counter += 1
 
         self.rotate(self.baseFilename, dfn)
+        # If the namer or rotator logged a record, that reopened the stream,
+        # which now points to the rotated file.
+        self.clh._close()
 
         if self.clh.use_gzip:
             self.clh.do_gzip(dfn)
