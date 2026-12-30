@@ -24,6 +24,10 @@
     log file that another thread has just reopened. A failed attempt to get the lock no longer releases a lock that
     another thread holds.
 
+    If the writing thread itself calls `close()`, for example from a rotation callback, the handler keeps both
+    locks until the outer write finishes. Previously, the write could continue without the file lock or leave
+    other threads blocked.
+
     Thanks to @Me-Phew for the detailed report and proposed fix.
 
   - Allow `logging.config.dictConfig()` to install a fallback configuration after handler initialization fails.

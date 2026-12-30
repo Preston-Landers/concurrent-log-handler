@@ -101,6 +101,35 @@ def errors(monkeypatch: pytest.MonkeyPatch) -> List[str]:
 
 
 @pytest.mark.parametrize("keep_file_open", [True, False], ids=["keep", "reopen"])
+@pytest.mark.parametrize("kind", ["size", "timed"])
+def test_close_from_namer(
+    tmp_path: Path, errors: List[str], kind: str, keep_file_open: bool
+) -> None:
+    """A reentrant close must leave the rotation and write under the file lock."""
+    handler = _make_handler(kind, tmp_path, False, keep_file_open)
+    inner = _inner(handler)
+    _emit(handler, "first")
+    _make_rollover_due(handler)
+    locked: List[bool] = []
+
+    def namer(name: str) -> str:
+        handler.namer = None
+        handler.close()
+        _emit(handler, "nested")
+        locked.append(_file_is_locked(handler))
+        return name
+
+    handler.namer = namer
+    _emit(handler, "second")
+    assert locked == [True]
+    assert not _file_is_locked(handler)
+    assert inner.stream is None
+    assert inner.stream_lock is None
+    assert errors == []
+    assert _records(tmp_path) == ["first", "nested", "second"]
+
+
+@pytest.mark.parametrize("keep_file_open", [True, False], ids=["keep", "reopen"])
 @pytest.mark.parametrize("use_gzip", [False, True], ids=["plain", "gzip"])
 @pytest.mark.parametrize(
     ("kind", "hook"), [("size", "namer"), ("timed", "namer"), ("timed", "rotator")]

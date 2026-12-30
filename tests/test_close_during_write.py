@@ -10,6 +10,7 @@ every other thread that logged through the handler blocked forever.
 import logging
 import threading
 import weakref
+from io import TextIOWrapper
 from pathlib import Path
 from typing import Callable, Generator, List, Union
 
@@ -143,7 +144,101 @@ def test_close_from_the_writing_thread(
     handler: AnyHandler, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """For example, a signal handler that calls logging.shutdown()."""
-    _run_during_write(handler, monkeypatch, handler.close)
+    inner = _inner(handler)
+    attempted = threading.Event()
+    finished = threading.Event()
+    acquired: List[bool] = []
+
+    def compete() -> None:
+        # Probe the lock without relying on the scheduler to run us in time.
+        acquired.append(inner._thread_lock.acquire(blocking=False))
+        if acquired[0]:
+            inner._thread_lock.release()
+        attempted.set()
+        # Direct emit() relies on _thread_lock alone for serialization.
+        handler.emit(logging.makeLogRecord({"msg": "competing"}))
+        finished.set()
+        test_done.wait()
+
+    def close_during_write() -> None:
+        handler.close()
+        _start(compete)
+        attempted.wait(TIMEOUT)
+
+    _run_during_write(handler, monkeypatch, close_during_write)
+    assert acquired == [False], "close() released the writer's thread lock"
+    assert finished.wait(TIMEOUT), "The competing writer is blocked"
+    assert inner._thread_lock.acquire(timeout=TIMEOUT)
+    inner._thread_lock.release()
+    assert Path(handler.baseFilename).read_text().splitlines() == ["first", "competing"]
+    handler.close()
+
+
+def test_close_during_lock_acquisition(
+    handler: AnyHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A signal can arrive before _do_lock() sets is_locked."""
+    inner = _inner(handler)
+    lock = inner._lock_stream_lock
+    still_open: List[bool] = []
+
+    def interrupted_lock(stream: TextIOWrapper) -> None:
+        lock(stream)
+        handler.close()
+        still_open.append(not stream.closed)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inner, "_lock_stream_lock", interrupted_lock)
+        _emit(handler, "first")
+    assert still_open == [True]
+    assert inner.stream_lock is None
+    assert not inner.is_locked
+    _assert_another_thread_can_log(handler)
+
+
+def test_shutdown_from_the_writing_thread(
+    handler: AnyHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """shutdown() closes both the timed handler and its inner handler."""
+    inner = _inner(handler)
+    closed: List[logging.Handler] = []
+    close = logging.Handler.close
+
+    def track_close(target: logging.Handler) -> None:
+        if target is handler or target is inner:
+            closed.append(target)
+        close(target)
+
+    def shutdown() -> None:
+        logging.shutdown([weakref.ref(handler), weakref.ref(inner)])
+        assert not closed, "Base close ran while the writer still held the locks"
+
+    monkeypatch.setattr(logging.Handler, "close", track_close)
+    _run_during_write(handler, monkeypatch, shutdown)
+    assert closed == ([inner] if inner is handler else [inner, handler])
+    assert inner.stream is None
+    assert inner.stream_lock is None
+    _assert_another_thread_can_log(handler)
+
+
+def test_close_during_failed_write(
+    handler: AnyHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deferred close must also run when the write raises."""
+    inner = _inner(handler)
+    errors: List[str] = []
+
+    def fail(msg: str) -> None:
+        handler.close()
+        raise OSError(msg)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inner, "do_write", fail)
+        patch.setattr(handler, "handleError", lambda r: errors.append(r.getMessage()))
+        _emit(handler, "failed")
+    assert errors == ["failed"]
+    assert inner.stream_lock is None
+    _emit(handler, "first")
     _assert_another_thread_can_log(handler)
 
 

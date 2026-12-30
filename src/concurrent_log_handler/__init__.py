@@ -68,7 +68,16 @@ import warnings
 from contextlib import contextmanager, suppress
 from io import TextIOWrapper
 from logging.handlers import BaseRotatingHandler, TimedRotatingFileHandler
-from typing import TYPE_CHECKING, Dict, Generator, List, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    Generator,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
 from portalocker import LOCK_EX, LOCK_NB, AlreadyLocked, lock, unlock
 
@@ -230,6 +239,9 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
         self.stream: Optional[TextIOWrapper] = None  # type: ignore[assignment]
         self.stream_lock: Optional[TextIOWrapper] = None
         self.is_locked = False
+        # Include time spent acquiring the file lock, before is_locked is set.
+        self._lock_depth = 0
+        self._pending_closes: Tuple[Callable[[], None], ...] = ()
         # In-process thread serialisation.  flock() is per-open-file-description
         # and does NOT serialise threads that share the same FD.  The RLock here
         # fills that gap and makes emit() safe to call directly from concurrent
@@ -597,11 +609,12 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
         # logging without deadlocking; the is_locked guard still causes those
         # recursive calls to return immediately.
         self._thread_lock.acquire()
+        self._lock_depth += 1
 
         # Local flag: should the finally block below release the RLock?
         # True for every early-exit path (recursive call, no stream_lock, error).
         # False only when the flock is also acquired; in that case _do_unlock()
-        # owns the matching release so there is no shared mutable state involved.
+        # owns the matching release.
         release_in_finally = True
         try:
             # Detect fork: flock() locks are per-open-file-description, so a
@@ -623,6 +636,7 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
                         self.stream_lock.close()
                 self.stream_lock = None
                 self.is_locked = False  # child does not inherit parent's lock state
+                self._pending_closes = ()
                 self._creation_pid = current_pid
 
             if self.is_locked:
@@ -662,7 +676,7 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
             if release_in_finally:
                 # Recursive call, no stream_lock, or lock acquisition failed:
                 # release the thread lock we acquired at the top.
-                self._thread_lock.release()
+                self._release_thread_lock()
 
     def _lock_stream_lock(self, stream_lock: TextIOWrapper) -> None:
         """Take the exclusive lock on the lock file. Wait while another process
@@ -699,22 +713,40 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
                 time.sleep(self.lockPollInterval)
 
     def _do_unlock(self) -> None:
-        if self.stream_lock:
-            if self.is_locked:
-                try:
-                    unlock(self.stream_lock)
-                    # self._console_log("Released lock")
-                finally:
-                    self.is_locked = False
-                    if not self._actual_keep_lock_file_open:
-                        self.stream_lock.close()
-                        self.stream_lock = None
-                    # Balance the _thread_lock.acquire() from _do_lock().
-                    # _do_lock() set release_in_finally=False when it succeeded,
-                    # so the thread lock is still held here and needs releasing.
-                    self._thread_lock.release()
-        else:
+        if not self.stream_lock:
             self._console_log("No self.stream_lock to unlock", stack=True)
+            return
+        if not self.is_locked:
+            return
+
+        try:
+            unlock(self.stream_lock)
+        finally:
+            self.is_locked = False
+            try:
+                if not self._actual_keep_lock_file_open:
+                    self.stream_lock.close()
+                    self.stream_lock = None
+            finally:
+                self._release_thread_lock()
+
+    def _release_thread_lock(self) -> None:
+        """Finish a deferred close on the way out of the outermost write."""
+        self._lock_depth -= 1
+        if self._lock_depth or not self._pending_closes:
+            self._thread_lock.release()
+            return
+
+        pending = self._pending_closes
+        self._pending_closes = ()
+        try:
+            self._close_streams()
+        finally:
+            self._thread_lock.release()
+            # The base close methods take logging locks. A thread holding
+            # one of them may itself be waiting for _thread_lock.
+            for finish_close in pending:
+                finish_close()
 
     def _at_fork_reinit(self) -> None:
         """Reset locks in a forked child. Python 3.9+ logging calls this.
@@ -725,49 +757,58 @@ class ConcurrentRotatingFileHandler(BaseRotatingHandler):
         its first log call blocks forever. (Before 3.9, logging holds every
         handler lock across fork(), so emit() cannot be in progress then.)
 
-        The child also inherits is_locked=True, and the lock file FD shares
-        its open file description with the parent. If the child then called
-        close() before it logged, the unlock() in close() would release the
-        parent's lock while the parent was still writing. Clear the flag; the
-        lock file is reopened later, by the fork check in _do_lock().
+        The parent's in-progress write and any deferred close belong to the
+        parent alone. The child must be able to close its copy immediately
+        without unlocking the parent's file. The fork check in _do_lock()
+        reopens the lock file on the child's first write.
         """
         super()._at_fork_reinit()  # type: ignore[misc]  # private; not in typeshed
         self._thread_lock = threading.RLock()
         self.is_locked = False
+        self._lock_depth = 0
+        self._pending_closes = ()
+
+    def _defer_close(self, finish_close: Callable[[], None]) -> bool:
+        """Only the writing thread can re-enter the RLock during a write.
+
+        Both the timed handler and its inner handler can be closed by shutdown().
+        Remember each base close method once, even if close() is called repeatedly.
+        """
+        with self._thread_lock:
+            if not self._lock_depth:
+                return False
+            if finish_close not in self._pending_closes:
+                self._pending_closes += (finish_close,)
+            return True
+
+    def _close_streams(self) -> None:
+        """Close both streams under _thread_lock, after releasing the file lock."""
+        try:
+            if self.stream and not self.stream.closed:
+                self.stream.close()
+        finally:
+            self.stream = None
+            if self.stream_lock and not self.stream_lock.closed:
+                self.stream_lock.close()
+            self.stream_lock = None
 
     def close(self) -> None:
         """Close log stream and stream_lock.
 
-        Wait for a write in progress in another thread. Without this, close()
-        cleared the state that _do_unlock() needs to release _thread_lock, and
-        every other thread that logged then blocked forever (Issue #92).
+        Wait for a write in another thread. If the writer itself calls close(),
+        defer cleanup until it finishes. Otherwise close() can release the file
+        lock early and leave other threads blocked forever (Issue #92).
         """
+        # Skip FileHandler.close(). It could close a stream another thread
+        # reopened after we released _thread_lock.
+        finish_close = super(logging.FileHandler, self).close
+        if self._defer_close(finish_close):
+            return
         try:
             with self._thread_lock:
-                # Always fully close files when the handler is closed
-                if self.stream and not self.stream.closed:
-                    self.stream.close()
-                # noinspection PyTypeChecker
-                self.stream = None
-
-                # If the lock is still held, this thread is inside emit() (for
-                # example, a signal handler called logging.shutdown()). Unlock
-                # fully here, because emit() can't after we clear stream_lock.
-                if self.is_locked:
-                    with suppress(Exception):
-                        self._do_unlock()
-
-                # Also close the lock file if it's open
-                if self.stream_lock and not self.stream_lock.closed:
-                    self.stream_lock.close()
-                self.stream_lock = None
+                self._close_streams()
         finally:
-            # Not under _thread_lock: this takes the global logging lock, and
-            # dictConfig() holds that lock when it calls close().
-            #
-            # Skip FileHandler.close(). It would close self.stream again, but
-            # by now another thread may have reopened it for a new record.
-            super(logging.FileHandler, self).close()
+            finish_close()
 
     def doRollover(self) -> None:  # noqa: C901, PLR0912
         """
@@ -1437,8 +1478,8 @@ class ConcurrentTimedRotatingFileHandler(TimedRotatingFileHandler):
     def initialize_rollover_time(self) -> None:
         """Run by the __init__ to read an existing rollover time from the lockfile,
         and if it can't do that, compute and write a new one."""
+        owns_lock = self.clh._do_lock()
         try:
-            self.clh._do_lock()
             self.read_rollover_time()
             self._console_log(
                 f"Initializing; current self.rolloverAt after read_rollover_time: {self.rolloverAt}"
@@ -1474,7 +1515,8 @@ class ConcurrentTimedRotatingFileHandler(TimedRotatingFileHandler):
                     stack=True,
                 )
         finally:
-            self.clh._do_unlock()
+            if owns_lock:
+                self.clh._do_unlock()
 
     def shouldRollover(self, record: logging.LogRecord) -> bool:
         """
@@ -1713,6 +1755,8 @@ class ConcurrentTimedRotatingFileHandler(TimedRotatingFileHandler):
         if hasattr(self, "clh") and self.clh:
             with suppress(Exception):
                 self.clh.close()
+                if self.clh._defer_close(super().close):
+                    return
         super(ConcurrentTimedRotatingFileHandler, self).close()
 
 
